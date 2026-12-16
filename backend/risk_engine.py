@@ -3,6 +3,25 @@ from __future__ import annotations
 import math
 import random
 from typing import Any
+from dataclasses import dataclass
+
+@dataclass
+class RiskResult:
+    miss_probability: float
+    projected_delay_mins: float
+    deterministic_delay_mins: float
+    p50_delay_mins: float
+    p90_delay_mins: float
+    transfer_buffer_effective_mins: float
+    station_penalty_mins: int
+    accessibility_penalty_mins: int
+    slack_margin_mins: float
+    fog_slowdown_factor: float
+    should_alert: bool
+    risk_level: str
+    confidence: float
+    trials: int
+    histogram: list[dict[str, Any]]
 
 STATION_PENALTY_MINS: dict[str, int] = {
     "small": 5,
@@ -135,20 +154,20 @@ def calculate_miss_risk(
     slack_margin_mins = round(effective_buffer - p90_delay, 1)
     should_alert = miss_probability >= 40.0 or slack_margin_mins < 0
 
-    return {
-        "miss_probability": miss_probability,
-        "projected_delay_mins": projected_delay,
-        "deterministic_delay_mins": round(deterministic_delay, 1),
-        "p50_delay_mins": p50_delay,
-        "p90_delay_mins": p90_delay,
-        "transfer_buffer_effective_mins": round(effective_buffer, 1),
-        "station_penalty_mins": station_penalty,
-        "accessibility_penalty_mins": access_penalty,
-        "slack_margin_mins": slack_margin_mins,
-        "fog_slowdown_factor": slowdown,
-        "should_alert": should_alert,
-        "risk_level": risk_level,
-        "confidence": confidence,
-        "trials": trials,
-        "histogram": _build_histogram(sorted_samples, bins=bins),
-    }
+    return RiskResult(
+        miss_probability=miss_probability,
+        projected_delay_mins=projected_delay,
+        deterministic_delay_mins=round(deterministic_delay, 1),
+        p50_delay_mins=p50_delay,
+        p90_delay_mins=p90_delay,
+        transfer_buffer_effective_mins=round(effective_buffer, 1),
+        station_penalty_mins=station_penalty,
+        accessibility_penalty_mins=access_penalty,
+        slack_margin_mins=slack_margin_mins,
+        fog_slowdown_factor=slowdown,
+        should_alert=should_alert,
+        risk_level=risk_level,
+        confidence=confidence,
+        trials=trials,
+        histogram=_build_histogram(sorted_samples, bins=bins),
+    )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 try:
@@ -11,6 +12,20 @@ except Exception:  # pragma: no cover
 
     def tool(fn):  # type: ignore
         return fn
+
+
+@dataclass
+class RecoveryPlan:
+    junction: str
+    risk_level: str
+    miss_probability: float
+    primary_action: str
+    alert_message: str
+    steps: list[dict[str, Any]]
+    backup_trains: list[dict[str, Any]]
+    transfer_guide: dict[str, Any]
+    agent_mode: str
+    decision_trace: list[str]
 
 
 @tool
@@ -65,7 +80,7 @@ def build_recovery_plan(
     risk_level: str = "low",
     min_departure_delay: int = 15,
     use_agent: bool = True,
-) -> dict[str, Any]:
+) -> RecoveryPlan:
     trains = get_backup_trains(junction=junction, min_departure_delay=min_departure_delay)
     guide = get_station_transfer_guide(junction=junction, accessibility=accessibility)
 
@@ -115,22 +130,21 @@ def build_recovery_plan(
 
     agent_mode = "deterministic_planner"
     if use_agent and STRANDS_AVAILABLE:
-        # Hook point when Strands model provider credentials are configured
         agent_mode = "strands_ready_deterministic_verified"
 
-    return {
-        "junction": junction,
-        "risk_level": level,
-        "miss_probability": miss_probability,
-        "primary_action": primary_action,
-        "alert_message": alert_message,
-        "steps": steps,
-        "backup_trains": trains,
-        "transfer_guide": guide,
-        "agent_mode": agent_mode,
-        "decision_trace": [
+    return RecoveryPlan(
+        junction=junction,
+        risk_level=level,
+        miss_probability=miss_probability,
+        primary_action=primary_action,
+        alert_message=alert_message,
+        steps=steps,
+        backup_trains=trains,
+        transfer_guide=guide,
+        agent_mode=agent_mode,
+        decision_trace=[
             f"Evaluated miss_probability={miss_probability}% and risk_level={level} for junction='{junction}'.",
             f"Computed {len(trains)} fallback train options starting from min_departure_delay={min_departure_delay}m.",
             f"Applied accessibility='{accessibility}' transfer guidance.",
         ],
-    }
+    )
