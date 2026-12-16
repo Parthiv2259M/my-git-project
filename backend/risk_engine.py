@@ -1,262 +1,154 @@
-"""
-risk_engine.py — Deterministic + Monte Carlo risk estimation for missed transfers.
-
-Design goals:
-- Deterministic base estimate (reproducible, explainable)
-- Monte Carlo overlay (500 trials) for probabilistic confidence
-- Pure functions, no I/O, easily testable
-"""
-
 from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, asdict
-from typing import Literal
+from typing import Any
 
-RiskLevel = Literal["low", "moderate", "high", "critical"]
+STATION_PENALTY_MINS: dict[str, int] = {
+    "small": 5,
+    "medium": 10,
+    "large": 18,
+    "mega": 25,
+}
 
-# Tunable constants (kept module-level so tests / configs can override)
-MONTE_CARLO_TRIALS = 500
-FOG_SLOWDOWN_FACTOR = 0.35      # worst-case speed reduction at 0m visibility
-FOG_REFERENCE_VISIBILITY = 1000 # meters; above this, fog has no effect
-DELAY_STD_DEV_FRACTION = 0.25   # uncertainty around deterministic delay
-
-
-@dataclass
-class RiskResult:
-    miss_probability: float          # 0–100
-    projected_delay_mins: float
-    p50_delay_mins: float
-    p90_delay_mins: float
-    histogram: list[int]
-    risk_level: RiskLevel
-    confidence: float                # 0–1
-    deterministic_delay_mins: float
-    transfer_buffer_effective_mins: float
-    trials: int
-
-    def to_dict(self) -> dict:
-        return asdict(self)
+ACCESSIBILITY_PENALTY_MINS: dict[str, int] = {
+    "none": 0,
+    "elderly": 10,
+    "luggage_heavy": 8,
+    "wheelchair": 15,
+}
 
 
-def _fog_speed_penalty(fog_visibility_meters: float) -> float:
-    """
-    Returns a multiplicative slowdown factor in [1.0, 1.0 + FOG_SLOWDOWN_FACTOR].
-    1.0 = no slowdown, 1.35 = 35% slower.
-    Smooth ramp: visibility 0m -> max penalty; >= reference -> none.
-    """
-    if fog_visibility_meters >= FOG_REFERENCE_VISIBILITY:
+def _visibility_slowdown_factor(visibility_meters: float) -> float:
+    """Ramps smoothly from 1.00x at >=1000m visibility up to 1.45x in dense zero-visibility fog."""
+    vis = max(0.0, min(1000.0, float(visibility_meters)))
+    if vis >= 1000.0:
         return 1.0
-    if fog_visibility_meters <= 0:
-        return 1.0 + FOG_SLOWDOWN_FACTOR
-    # linear ramp
-    ratio = 1.0 - (fog_visibility_meters / FOG_REFERENCE_VISIBILITY)
-    return 1.0 + FOG_SLOWDOWN_FACTOR * ratio
+    # Non-linear curve: dense fog (<200m) causes sharper operational caution
+    normalized = (1000.0 - vis) / 1000.0
+    return round(1.0 + 0.45 * (normalized ** 1.35), 4)
 
 
-def _accessibility_penalty(accessibility: str | None) -> float:
-    """
-    Extra minutes required to transfer for passengers needing assistance.
-    """
-    if not accessibility:
-        return 0.0
-    acc = accessibility.lower().strip()
-    table = {
-        "none": 0.0,
-        "standard": 0.0,
-        "wheelchair": 8.0,
-        "mobility": 8.0,
-        "visual": 5.0,
-        "hearing": 3.0,
-        "elderly": 5.0,
-        "assisted": 6.0,
-    }
-    return table.get(acc, 3.0)  # unknown accessibility need -> conservative 3 min
+def _build_histogram(samples: list[float], bins: int = 10) -> list[dict[str, Any]]:
+    if not samples:
+        return []
+    low = min(samples)
+    high = max(samples)
+    if math.isclose(low, high):
+        return [{"bin_index": 0, "range_min": round(low, 1), "range_max": round(high, 1), "count": len(samples)}]
 
-
-def _station_penalty(station_complexity: str | None) -> float:
-    """
-    Extra minutes for navigating large/complex junctions.
-    """
-    if not station_complexity:
-        return 2.0
-    table = {
-        "small": 1.0,
-        "medium": 2.0,
-        "large": 4.0,
-        "mega": 6.0,
-        "hub": 6.0,
-    }
-    return table.get(station_complexity.lower(), 2.0)
-
-
-def _deterministic_delay(
-    leg1_delay_mins: float,
-    fog_visibility_meters: float,
-    remaining_distance_km: float,
-    remaining_time_mins: float,
-) -> float:
-    """
-    Deterministic projected arrival delay:
-      leg1_delay + fog-induced slowdown on remaining leg.
-    """
-    if remaining_time_mins <= 0:
-        return max(0.0, leg1_delay_mins)
-
-    # implied speed (km/min) assuming nominal remaining_time
-    if remaining_distance_km > 0:
-        nominal_speed = remaining_distance_km / remaining_time_mins
-    else:
-        nominal_speed = 1.0  # fallback
-
-    slowdown = _fog_speed_penalty(fog_visibility_meters)
-    # effective speed reduced -> time increases proportionally
-    fog_extra_time = remaining_time_mins * (slowdown - 1.0)
-
-    # small deterministic buffer for dwell/boarding
-    dwell_extra = 0.0
-    return max(0.0, leg1_delay_mins + fog_extra_time + dwell_extra)
-
-
-def _risk_level_from_probability(p: float) -> RiskLevel:
-    if p < 15:
-        return "low"
-    if p < 40:
-        return "moderate"
-    if p < 70:
-        return "high"
-    return "critical"
-
-
-def _confidence_from_spread(std_dev: float, mean: float) -> float:
-    """
-    Higher confidence when Monte Carlo spread is small relative to mean delay.
-    Returns value in [0.5, 0.99].
-    """
-    if mean <= 0.01:
-        return 0.99
-    cv = std_dev / mean  # coefficient of variation
-    # cv=0 -> 0.99, cv>=1 -> 0.5
-    conf = 0.99 - 0.49 * min(1.0, cv)
-    return round(max(0.5, conf), 3)
-
-
-def _percentile(samples: list[float], percentile: float) -> float:
-    ordered = sorted(samples)
-    position = (len(ordered) - 1) * percentile
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    fraction = position - lower
-    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
-
-
-def _histogram(samples: list[float], bins: int = 10) -> list[int]:
+    width = (high - low) / bins
     counts = [0] * bins
-    minimum = min(samples)
-    maximum = max(samples)
-    if minimum == maximum:
-        counts[0] = len(samples)
-        return counts
+    for val in samples:
+        idx = min(bins - 1, int((val - low) / width))
+        counts[idx] += 1
 
-    width = (maximum - minimum) / bins
-    for sample in samples:
-        index = min(bins - 1, int((sample - minimum) / width))
-        counts[index] += 1
-    return counts
+    return [
+        {
+            "bin_index": i,
+            "range_min": round(low + i * width, 1),
+            "range_max": round(low + (i + 1) * width, 1),
+            "count": counts[i],
+        }
+        for i in range(bins)
+    ]
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return sorted_vals[int(k)]
+    return sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f)
 
 
 def calculate_miss_risk(
     leg1_delay_mins: float,
     fog_visibility_meters: float,
-    remaining_distance_km: float,
-    remaining_time_mins: float,
-    transfer_buffer_mins: float,
-    station_complexity: str | None = None,
-    accessibility: str | None = None,
-    trials: int = MONTE_CARLO_TRIALS,
-    seed: int | None = 42,
-) -> RiskResult:
-    """
-    Estimate probability of missing a transfer.
-
-    Parameters
-    ----------
-    leg1_delay_mins : delay already accrued on the first leg (minutes)
-    fog_visibility_meters : current visibility
-    remaining_distance_km : distance left on current leg
-    remaining_time_mins : nominal time left on current leg
-    transfer_buffer_mins : scheduled buffer between arrival and next departure
-    station_complexity : 'small'|'medium'|'large'|'mega' (optional)
-    accessibility : passenger accessibility need (optional)
-    trials : Monte Carlo sample count (default 500)
-    seed : RNG seed for reproducibility (None -> nondeterministic)
-
-    Returns
-    -------
-    RiskResult
-    """
-    # Effective buffer after station + accessibility penalties
-    effective_buffer = (
-        transfer_buffer_mins
-        - _station_penalty(station_complexity)
-        - _accessibility_penalty(accessibility)
-    )
-    effective_buffer = max(0.0, effective_buffer)
-
-    det_delay = _deterministic_delay(
-        leg1_delay_mins,
-        fog_visibility_meters,
-        remaining_distance_km,
-        remaining_time_mins,
-    )
-
-    # Monte Carlo: sample delay around deterministic estimate
+    remaining_distance_km: float = 120.0,
+    remaining_time_mins: float = 90.0,
+    transfer_buffer_mins: float = 30.0,
+    station_complexity: str = "large",
+    accessibility: str = "none",
+    trials: int = 500,
+    seed: int = 42,
+    bins: int = 10,
+) -> dict[str, Any]:
     rng = random.Random(seed)
-    std = max(1.0, det_delay * DELAY_STD_DEV_FRACTION) if det_delay > 0 else 0.5
 
-    # Use log-normal-ish sampling for positive, right-skewed delays
-    misses = 0
+    station_key = station_complexity.lower().strip()
+    access_key = accessibility.lower().strip()
+
+    station_penalty = STATION_PENALTY_MINS.get(station_key, 12)
+    access_penalty = ACCESSIBILITY_PENALTY_MINS.get(access_key, 0)
+    effective_buffer = max(1.0, float(transfer_buffer_mins) - station_penalty - access_penalty)
+
+    slowdown = _visibility_slowdown_factor(fog_visibility_meters)
+    # Corridor distance & remaining travel time both contribute to additional fog friction
+    distance_factor = 1.0 + min(0.35, max(0.0, remaining_distance_km) / 800.0)
+    fog_added_mins = max(0.0, float(remaining_time_mins)) * (slowdown - 1.0) * distance_factor
+    deterministic_delay = max(0.0, float(leg1_delay_mins) + fog_added_mins)
+
+    # Higher visibility uncertainty in patchy fog (150m-500m) than near-zero or clear skies
+    fog_uncertainty = 0.18 if fog_visibility_meters >= 800 else (0.30 if fog_visibility_meters >= 150 else 0.24)
+
     samples: list[float] = []
+    missed_count = 0
+
     for _ in range(trials):
-        # Box-Muller for normal, then clamp >= 0
-        u1 = rng.random() or 1e-9
-        u2 = rng.random()
-        z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-        sampled = det_delay + z * std
-        if sampled < 0:
-            sampled = 0.0
-        samples.append(sampled)
-        if sampled > effective_buffer:
-            misses += 1
+        # Sample corridor fog fluctuation around the reported visibility
+        sampled_vis = max(20.0, min(1200.0, rng.gauss(fog_visibility_meters, 90.0)))
+        sampled_slowdown = _visibility_slowdown_factor(sampled_vis)
+        sampled_fog_add = max(0.0, float(remaining_time_mins)) * (sampled_slowdown - 1.0) * distance_factor
 
-    miss_probability = 100.0 * misses / trials
+        sigma = max(4.0, deterministic_delay * fog_uncertainty)
+        projected = max(0.0, rng.gauss(float(leg1_delay_mins) + sampled_fog_add, sigma))
+        samples.append(projected)
 
-    # projected delay = mean of samples (smooth, not just deterministic)
-    projected = sum(samples) / trials
+        # Connection is missed when arrival slippage exceeds available effective transfer buffer
+        if projected > effective_buffer:
+            missed_count += 1
 
-    # sample std for confidence
-    if trials > 1:
-        mean = projected
-        var = sum((s - mean) ** 2 for s in samples) / (trials - 1)
-        sample_std = math.sqrt(var)
+    sorted_samples = sorted(samples)
+    miss_probability = round((missed_count / max(1, trials)) * 100.0, 1)
+    p50_delay = round(_percentile(sorted_samples, 50), 1)
+    p90_delay = round(_percentile(sorted_samples, 90), 1)
+    projected_delay = round(sum(samples) / max(1, trials), 1)
+
+    mean_val = projected_delay
+    std_val = math.sqrt(sum((x - mean_val) ** 2 for x in samples) / max(1, trials))
+    cv = (std_val / mean_val) if mean_val > 1e-6 else 0.0
+    confidence = round(max(0.35, min(0.98, 1.0 - min(0.60, cv * 0.75))), 2)
+
+    if miss_probability < 15.0:
+        risk_level = "low"
+    elif miss_probability < 40.0:
+        risk_level = "moderate"
+    elif miss_probability < 70.0:
+        risk_level = "high"
     else:
-        sample_std = std
+        risk_level = "critical"
 
-    confidence = _confidence_from_spread(sample_std, projected)
-    risk_level = _risk_level_from_probability(miss_probability)
-    p50_delay = _percentile(samples, 0.50)
-    p90_delay = _percentile(samples, 0.90)
+    slack_margin_mins = round(effective_buffer - p90_delay, 1)
+    should_alert = miss_probability >= 40.0 or slack_margin_mins < 0
 
-    return RiskResult(
-        miss_probability=round(miss_probability, 2),
-        projected_delay_mins=round(projected, 2),
-        p50_delay_mins=round(p50_delay, 2),
-        p90_delay_mins=round(p90_delay, 2),
-        histogram=_histogram(samples),
-        risk_level=risk_level,
-        confidence=confidence,
-        deterministic_delay_mins=round(det_delay, 2),
-        transfer_buffer_effective_mins=round(effective_buffer, 2),
-        trials=trials,
-    )
+    return {
+        "miss_probability": miss_probability,
+        "projected_delay_mins": projected_delay,
+        "deterministic_delay_mins": round(deterministic_delay, 1),
+        "p50_delay_mins": p50_delay,
+        "p90_delay_mins": p90_delay,
+        "transfer_buffer_effective_mins": round(effective_buffer, 1),
+        "station_penalty_mins": station_penalty,
+        "accessibility_penalty_mins": access_penalty,
+        "slack_margin_mins": slack_margin_mins,
+        "fog_slowdown_factor": slowdown,
+        "should_alert": should_alert,
+        "risk_level": risk_level,
+        "confidence": confidence,
+        "trials": trials,
+        "histogram": _build_histogram(sorted_samples, bins=bins),
+    }
