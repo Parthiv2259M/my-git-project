@@ -104,7 +104,9 @@ export default function FogRailGuardPage() {
       <div className="max-w-6xl mx-auto space-y-6">
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-800 pb-4">
           <div>
-            <p className="text-xs uppercase tracking-widest text-amber-400">Winter Rail Connection Protector</p>
+            <p className="text-xs uppercase tracking-widest text-amber-400">
+              Winter Rail Connection Protector
+            </p>
             <h1 className="text-2xl md:text-3xl font-bold">FogRail Guard</h1>
           </div>
           <button
