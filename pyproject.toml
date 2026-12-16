@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+pythonpath = [".", "backend"]
+
+[tool.mutmut]
+source_paths = [
+  "backend/risk_engine.py",
+  "backend/recovery_agent.py",
+]
